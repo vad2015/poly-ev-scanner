@@ -1,4 +1,4 @@
-import os, re, json, time, requests
+import os, re, json, time, math, requests
 from datetime import datetime, timezone
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -20,6 +20,27 @@ GAMMA_URL = "https://" + "gamma-api." + "polymarket." + "com"
 DERIBIT_URL = "https://" + "www." + "deribit." + "com/api/v2/public"
 PM_EVENT_BASE = "https://" + "polymarket." + "com/event/"
 
+def norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+def calc_one_touch_prob(spot, barrier, iv, years_to_pm_end):
+    """Точна формула ймовірності дотику (One-Touch) з урахуванням реального часу Polymarket."""
+    if years_to_pm_end <= 0 or iv <= 0 or spot <= 0 or barrier <= 0:
+        return 0.0
+    if (barrier >= spot and spot >= barrier) or (barrier <= spot and spot <= barrier):
+        return 1.0
+    sigma_sqrt_t = iv * math.sqrt(years_to_pm_end)
+    mu = -0.5 * (iv ** 2)
+    if barrier > spot:
+        d1 = (math.log(spot / barrier) + mu * years_to_pm_end) / sigma_sqrt_t
+        d2 = (math.log(spot / barrier) - mu * years_to_pm_end) / sigma_sqrt_t
+        prob = norm_cdf(d1) + ((barrier / spot) ** (-1.0)) * norm_cdf(d2)
+    else:
+        d1 = (math.log(barrier / spot) - mu * years_to_pm_end) / sigma_sqrt_t
+        d2 = (math.log(barrier / spot) + mu * years_to_pm_end) / sigma_sqrt_t
+        prob = norm_cdf(d1) + ((barrier / spot) ** (-1.0)) * norm_cdf(d2)
+    return max(0.01, min(0.98, prob))
+
 def load_history():
     if os.path.exists(HISTORY_FILE):
         try:
@@ -37,7 +58,6 @@ def save_history(history):
 
 def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Missing TELEGRAM_TOKEN or TELEGRAM_CHAT_ID")
         return
     url = f"{TG_URL}/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
@@ -74,9 +94,13 @@ def get_all_deribit_options(coin):
         exp_str, strike = parts[1], float(parts[2])
         bid = float(item.get("bid_price") or 0)
         ask = float(item.get("ask_price") or 0)
+        mark_iv = float(item.get("mark_iv") or 0) / 100.0
         spot = float(item.get("underlying_price") or spot)
         if bid > 0 and ask > 0 and spot > 0:
-            expirations.setdefault(exp_str, {})[strike] = ((bid + ask) / 2.0) * spot
+            expirations.setdefault(exp_str, {})[strike] = {
+                "mid": ((bid + ask) / 2.0) * spot,
+                "iv": mark_iv if mark_iv > 0 else 0.55
+            }
     return expirations, spot
 
 def find_closest_expiry(expirations_keys, target_dt):
@@ -138,7 +162,8 @@ def parse_event_markets(ev, now_utc):
     except Exception:
         return []
 
-    days_left = max(0, (end_dt - now_utc).days)
+    secs_left = max(0, (end_dt - now_utc).total_seconds())
+    days_left = int(secs_left // 86400)
     if days_left == 0:
         horizon = "Денний"
     elif days_left <= 7:
@@ -176,13 +201,14 @@ def parse_event_markets(ev, now_utc):
                 "no_ask": n_ask,
                 "one_touch": is_one_touch,
                 "end_dt": end_dt,
+                "secs_left": secs_left,
                 "days_left": days_left,
                 "horizon": horizon
             })
     return markets
 
-def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
-    strikes = sorted(mids.keys())
+def evaluate_and_alert(coin, spot, exp_code, pm, opt_chain, history):
+    strikes = sorted(opt_chain.keys())
     t = pm["strike"]
     if t not in strikes:
         return False
@@ -190,14 +216,14 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
     if idx == 0 or idx == len(strikes) - 1:
         return False
 
-    k_low, k_high = strikes[idx - 1], strikes[idx + 1]
-    prob_above = (mids[k_low] - mids[k_high]) / (k_high - k_low)
-    prob_above = max(0.005, min(0.995, prob_above))
-
     if pm["one_touch"]:
-        fair_yes = min(0.98, prob_above * 2.0) if t >= spot else min(0.98, (1.0 - prob_above) * 2.0)
+        iv = opt_chain[t]["iv"]
+        years_left = pm["secs_left"] / (365.0 * 86400.0)
+        fair_yes = calc_one_touch_prob(spot, t, iv, years_left)
     else:
-        fair_yes = prob_above
+        k_low, k_high = strikes[idx - 1], strikes[idx + 1]
+        prob_above = (opt_chain[k_low]["mid"] - opt_chain[k_high]["mid"]) / (k_high - k_low)
+        fair_yes = max(0.005, min(0.995, prob_above))
 
     fair_no = 1.0 - fair_yes
     min_edge = MIN_EDGE_LONG_PCT if pm["days_left"] > 14 else MIN_EDGE_SHORT_PCT
@@ -215,10 +241,10 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
                 emoji = "🟢" if side == "YES" else "🔴"
                 msg = (
                     f"🎯 <b>+EV СИГНАЛ {coin} (Спот: ${spot:,.2f})</b>\n"
-                    f"⏱ Горизонт: <b>{pm['horizon']}</b> (~{pm['days_left']} дн. | експ. Deribit {exp_code})\n"
+                    f"⏱ Горизонт: <b>{pm['horizon']}</b> (~{pm['days_left']} дн. | IV Deribit {opt_chain[t]['iv']*100:.1f}%)\n"
                     f"📌 {pm['question']}\n\n"
                     f"{emoji} <b>Дія: КУПИТИ {side}</b> по <b>${ask_p:.3f}</b> ({ask_p*100:.1f}%)\n"
-                    f"📊 <b>Справедлива оцінка Deribit:</b> <b>{fair_p*100:.1f}%</b> (Перевага: <b>+{edge:.1f}%</b>)\n"
+                    f"📊 <b>Справедлива оцінка (One-Touch/IV):</b> <b>{fair_p*100:.1f}%</b> (Перевага: <b>+{edge:.1f}%</b>)\n"
                     f"📈 <b>Очікувана дохідність (+EV):</b> <b>+{ev:.1f}%</b>\n"
                     f"💰 <b>Рекомендована ставка (¼ Келлі):</b> <b>${bet:.2f}</b> (~{shares} акцій)\n"
                     f"🔗 <a href='{event_url}'>Відкрити подію на Polymarket</a>"
@@ -238,20 +264,17 @@ def main():
         if not expirations:
             continue
         events = fetch_active_coin_events(pm_name)
-        print(f"[{coin}] Spot=${spot:,.2f} | Deribit exp={len(expirations)} | PM events={len(events)}")
-
-        for ev in events:
-            markets = parse_event_markets(ev, now_utc)
-            for pm in markets:
-                best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
-                max_allowed_diff = max(2, int(pm["days_left"] * 0.15))
-                if best_exp and diff_days <= max_allowed_diff:
-                    if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
-                        any_updated = True
-
-    if any_updated:
-        save_history(hist)
-    print("Multi-timeframe EV scan complete.")
-
-if __name__ == "__main__":
-    main()
+print(f"[{coin}] Spot=${spot:,.2f} | Deribit exp={len(expirations)} | PM events={len(events)}")
+for ev in events:
+markets = parse_event_markets(ev, now_utc)
+for pm in markets:
+best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
+max_allowed_diff = max(3, int(pm["days_left"] * 0.20))
+if best_exp and diff_days <= max_allowed_diff:
+if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
+any_updated = True
+if any_updated:
+save_history(hist)
+print("Multi-timeframe EV scan complete.")
+if name == "main":
+main()
