@@ -18,6 +18,7 @@ TG_URL = "https://" + "api." + "telegram." + "org"
 CLOB_URL = "https://" + "clob." + "polymarket." + "com"
 GAMMA_URL = "https://" + "gamma-api." + "polymarket." + "com"
 DERIBIT_URL = "https://" + "www." + "deribit." + "com/api/v2/public"
+PM_EVENT_BASE = "https://" + "polymarket." + "com/event/"
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -128,6 +129,7 @@ def fetch_active_coin_events(pm_name):
     return events
 
 def parse_event_markets(ev, now_utc):
+    slug = ev.get("slug", "")
     title = ev.get("title", "").lower()
     is_one_touch = any(k in title for k in ["hit", "reach"])
     end_str = ev.get("endDate", "")
@@ -167,6 +169,7 @@ def parse_event_markets(ev, now_utc):
         y_ask, n_ask = get_clob_best_ask(ids[0]), get_clob_best_ask(ids[1])
         if y_ask and n_ask:
             markets.append({
+                "slug": slug,
                 "question": q,
                 "strike": strike,
                 "yes_ask": y_ask,
@@ -199,6 +202,7 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
     fair_no = 1.0 - fair_yes
     min_edge = MIN_EDGE_LONG_PCT if pm["days_left"] > 14 else MIN_EDGE_SHORT_PCT
     now, updated = time.time(), False
+    event_url = f"{PM_EVENT_BASE}{pm['slug']}"
 
     for side, fair_p, ask_p in [("YES", fair_yes, pm["yes_ask"]), ("NO", fair_no, pm["no_ask"])]:
         edge = (fair_p - ask_p) * 100
@@ -216,7 +220,8 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
                     f"{emoji} <b>Дія: КУПИТИ {side}</b> по <b>${ask_p:.3f}</b> ({ask_p*100:.1f}%)\n"
                     f"📊 <b>Справедлива оцінка Deribit:</b> <b>{fair_p*100:.1f}%</b> (Перевага: <b>+{edge:.1f}%</b>)\n"
                     f"📈 <b>Очікувана дохідність (+EV):</b> <b>+{ev:.1f}%</b>\n"
-                    f"💰 <b>Рекомендована ставка (¼ Келлі):</b> <b>${bet:.2f}</b> (~{shares} акцій)"
+                    f"💰 <b>Рекомендована ставка (¼ Келлі):</b> <b>${bet:.2f}</b> (~{shares} акцій)\n"
+                    f"🔗 <a href='{event_url}'>Відкрити подію на Polymarket</a>"
                 )
                 send_telegram(msg)
                 history[key] = now
