@@ -228,7 +228,7 @@ def evaluate_and_alert(coin, spot, exp_code, pm, opt_chain, history):
     fair_no = 1.0 - fair_yes
     min_edge = MIN_EDGE_LONG_PCT if pm["days_left"] > 14 else MIN_EDGE_SHORT_PCT
     now, updated = time.time(), False
-    event_url = f"{PM_EVENT_BASE}{pm['slug']}"
+        event_url = f"{PM_EVENT_BASE}{pm['slug']}"
 
     for side, fair_p, ask_p in [("YES", fair_yes, pm["yes_ask"]), ("NO", fair_no, pm["no_ask"])]:
         edge = (fair_p - ask_p) * 100
@@ -264,17 +264,20 @@ def main():
         if not expirations:
             continue
         events = fetch_active_coin_events(pm_name)
-print(f"[{coin}] Spot=${spot:,.2f} | Deribit exp={len(expirations)} | PM events={len(events)}")
-for ev in events:
-markets = parse_event_markets(ev, now_utc)
-for pm in markets:
-best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
-max_allowed_diff = max(3, int(pm["days_left"] * 0.20))
-if best_exp and diff_days <= max_allowed_diff:
-if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
-any_updated = True
-if any_updated:
-save_history(hist)
-print("Multi-timeframe EV scan complete.")
-if name == "main":
-main()
+        print(f"[{coin}] Spot=${spot:,.2f} | Deribit exp={len(expirations)} | PM events={len(events)}")
+
+        for ev in events:
+            markets = parse_event_markets(ev, now_utc)
+            for pm in markets:
+                best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
+                max_allowed_diff = max(3, int(pm["days_left"] * 0.20))
+                if best_exp and diff_days <= max_allowed_diff:
+                    if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
+                        any_updated = True
+
+    if any_updated:
+        save_history(hist)
+    print("Multi-timeframe EV scan complete.")
+
+if __name__ == "__main__":
+    main()
