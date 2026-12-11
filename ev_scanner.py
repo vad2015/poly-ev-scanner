@@ -1,16 +1,17 @@
 import os, re, json, time, requests
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 COINS = [("BTC", "bitcoin"), ("ETH", "ethereum")]
 
-BANKROLL_USD = 200.0        # Ваш загальний банк на Polymarket ($)
-MIN_EDGE_PCT = 6.0          # Мінімальна перевага в ймовірності (%)
-MIN_EV_PCT = 12.0           # Мінімальне позитивне очікування (+EV) у %
-KELLY_FRACTION = 0.25       # Чверть Келлі (захист банку)
-ALERT_COOLDOWN_SEC = 7200   # Пауза 2 години перед повторним сигналом на той самий рівень
+BANKROLL_USD = 200.0          # Ваш загальний банк на Polymarket ($)
+MIN_EDGE_SHORT_PCT = 6.0      # Мін. перевага (%) для денних та тижневих ринків (до 14 днів)
+MIN_EDGE_LONG_PCT = 10.0      # Мін. перевага (%) для місячних та річних ринків (понад 14 днів)
+MIN_EV_PCT = 12.0             # Мінімальне позитивне очікування (+EV) у %
+KELLY_FRACTION = 0.25         # Чверть Келлі (захист банку)
+ALERT_COOLDOWN_SEC = 7200     # Пауза 2 години перед повторним сигналом на той самий рівень
 HISTORY_FILE = "sent_ev_alerts.json"
 
 TG_URL = "https://" + "api." + "telegram." + "org"
@@ -88,7 +89,7 @@ def find_closest_expiry(expirations_keys, target_dt):
                 best_exp = exp
         except Exception:
             continue
-    return best_exp
+    return best_exp, min_diff
 
 def calc_kelly_bet(fair_prob, price):
     if price <= 0 or price >= 1:
@@ -99,18 +100,55 @@ def calc_kelly_bet(fair_prob, price):
     bet = BANKROLL_USD * max(0.0, kelly_f) * KELLY_FRACTION
     return min(round(bet, 2), round(BANKROLL_USD * 0.25, 2))
 
-def parse_polymarket_event(slug, is_one_touch=False):
+def fetch_active_coin_events(pm_name):
+    """Автоматично шукає всі денні, тижневі, місячні та річні цінові події для монети."""
+    events = []
+    seen_slugs = set()
+    for offset in:
+        try:
+            resp = requests.get(
+                f"{GAMMA_URL}/events",
+                params={"active": "true", "closed": "false", "tag_slug": "crypto", "limit": 100, "offset": offset},
+                timeout=10
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+        except Exception as e:
+            print(f"Gamma Error: {e}")
+            break
+        if not batch:
+            break
+        for ev in batch:
+            slug = ev.get("slug", "")
+            title = ev.get("title", "").lower()
+            if slug in seen_slugs or pm_name not in title:
+                continue
+            if any(k in title for k in ["above", "hit", "reach"]):
+                seen_slugs.add(slug)
+                events.append(ev)
+    return events
+
+def parse_event_markets(ev, now_utc):
+    title = ev.get("title", "").lower()
+    is_one_touch = any(k in title for k in ["hit", "reach"])
+    end_str = ev.get("endDate", "")
     try:
-        resp = requests.get(f"{GAMMA_URL}/events", params={"slug": slug}, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
+        end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
     except Exception:
         return []
-    if not data:
-        return []
+
+    days_left = max(0, (end_dt - now_utc).days)
+    if days_left == 0:
+        horizon = "Денний"
+    elif days_left <= 7:
+        horizon = "Тижневий"
+    elif days_left <= 35:
+        horizon = "Місячний"
+    else:
+        horizon = "Річний / Довгостроковий"
 
     markets = []
-    for m in data[0].get("markets", []):
+    for m in ev.get("markets", []):
         if m.get("closed"):
             continue
         q = m.get("question", "")
@@ -129,7 +167,16 @@ def parse_polymarket_event(slug, is_one_touch=False):
             continue
         y_ask, n_ask = get_clob_best_ask(ids[0]), get_clob_best_ask(ids[1])
         if y_ask and n_ask:
-            markets.append({"question": q, "strike": strike, "yes_ask": y_ask, "no_ask": n_ask, "one_touch": is_one_touch})
+            markets.append({
+                "question": q,
+                "strike": strike,
+                "yes_ask": y_ask,
+                "no_ask": n_ask,
+                "one_touch": is_one_touch,
+                "end_dt": end_dt,
+                "days_left": days_left,
+                "horizon": horizon
+            })
     return markets
 
 def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
@@ -147,26 +194,25 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
 
     if pm["one_touch"]:
         fair_yes = min(0.98, prob_above * 2.0) if t >= spot else min(0.98, (1.0 - prob_above) * 2.0)
-        horizon_label = f"Місячний One-Touch (експ. Deribit {exp_code})"
     else:
         fair_yes = prob_above
-        horizon_label = f"Денний рівень (експ. Deribit {exp_code})"
 
     fair_no = 1.0 - fair_yes
+    min_edge = MIN_EDGE_LONG_PCT if pm["days_left"] > 14 else MIN_EDGE_SHORT_PCT
     now, updated = time.time(), False
 
     for side, fair_p, ask_p in [("YES", fair_yes, pm["yes_ask"]), ("NO", fair_no, pm["no_ask"])]:
         edge = (fair_p - ask_p) * 100
         ev = ((fair_p / ask_p) - 1.0) * 100 if ask_p > 0 else 0
-        if edge >= MIN_EDGE_PCT and ev >= MIN_EV_PCT and 0.05 <= ask_p <= 0.90:
-            key = f"EV_{coin}_{side}_{t}_{exp_code}_{pm['one_touch']}"
+        if edge >= min_edge and ev >= MIN_EV_PCT and 0.05 <= ask_p <= 0.90:
+            key = f"EV_{coin}_{side}_{t}_{exp_code}_{pm['horizon']}"
             if now - history.get(key, 0) > ALERT_COOLDOWN_SEC:
                 bet = calc_kelly_bet(fair_p, ask_p)
                 shares = int(bet / ask_p)
                 emoji = "🟢" if side == "YES" else "🔴"
                 send_telegram(
                     f"🎯 <b>+EV СИГНАЛ {coin} (Спот: ${spot:,.2f})</b>\n"
-                    f"⏱ {horizon_label}\n"
+                    f"⏱ Горизонт: <b>{pm['horizon']}</b> (~{pm['days_left']} дн. | експ. Deribit {exp_code})\n"
                     f"📌 {pm['question']}\n\n"
                     f"{emoji} <b>Дія: КУПИТИ {side}</b> по <b>${ask_p:.3f}</b> ({ask_p*100:.1f}%)\n"
                     f"📊 <b>Справедлива оцінка Deribit:</b> <b>{fair_p*100:.1f}%</b> (Перевага: <b>+{edge:.1f}%</b>)\n"
@@ -179,13 +225,6 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
 
 def main():
     now_utc = datetime.now(timezone.utc)
-    daily_dt = now_utc + timedelta(days=1) if now_utc.hour >= 8 else now_utc
-    daily_slug_date = f"{daily_dt.strftime('%B').lower()}-{daily_dt.day}-{daily_dt.year}"
-    month_name = now_utc.strftime("%B").lower()
-
-    next_month = (now_utc.replace(day=28) + timedelta(days=4)).replace(day=1)
-    month_end_dt = next_month - timedelta(days=1)
-
     hist = load_history()
     any_updated = False
 
@@ -193,25 +232,22 @@ def main():
         expirations, spot = get_all_deribit_options(coin)
         if not expirations:
             continue
-        print(f"[{coin}] Spot=${spot:,.2f} | Expirations={len(expirations)}")
+        events = fetch_active_coin_events(pm_name)
+        print(f"[{coin}] Spot=${spot:,.2f} | Deribit exp={len(expirations)} | PM events={len(events)}")
 
-        daily_exp = find_closest_expiry(expirations.keys(), daily_dt)
-        if daily_exp:
-            daily_markets = parse_polymarket_event(f"{pm_name}-above-on-{daily_slug_date}", is_one_touch=False)
-            for pm in daily_markets:
-                if evaluate_and_alert(coin, spot, daily_exp, pm, expirations[daily_exp], hist):
-                    any_updated = True
-
-        monthly_exp = find_closest_expiry(expirations.keys(), month_end_dt)
-        if monthly_exp:
-            monthly_markets = parse_polymarket_event(f"what-price-will-{pm_name}-hit-in-{month_name}", is_one_touch=True)
-            for pm in monthly_markets:
-                if evaluate_and_alert(coin, spot, monthly_exp, pm, expirations[monthly_exp], hist):
-                    any_updated = True
+        for ev in events:
+            markets = parse_event_markets(ev, now_utc)
+            for pm in markets:
+                best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
+                # Допускаємо розбіжність дати експірації не більше ніж 15% від терміну до кінця події (або 2 дні для коротких)
+                max_allowed_diff = max(2, int(pm["days_left"] * 0.15))
+                if best_exp and diff_days <= max_allowed_diff:
+                    if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
+                        any_updated = True
 
     if any_updated:
         save_history(hist)
-    print("EV scan complete.")
+    print("Multi-timeframe EV scan complete.")
 
 if __name__ == "__main__":
     main()
