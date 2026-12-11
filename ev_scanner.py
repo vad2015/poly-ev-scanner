@@ -6,12 +6,12 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 COINS = [("BTC", "bitcoin"), ("ETH", "ethereum")]
 
-BANKROLL_USD = 200.0          # Ваш загальний банк на Polymarket ($)
-MIN_EDGE_SHORT_PCT = 6.0      # Мін. перевага (%) для денних та тижневих ринків (до 14 днів)
-MIN_EDGE_LONG_PCT = 10.0      # Мін. перевага (%) для місячних та річних ринків (понад 14 днів)
-MIN_EV_PCT = 12.0             # Мінімальне позитивне очікування (+EV) у %
-KELLY_FRACTION = 0.25         # Чверть Келлі (захист банку)
-ALERT_COOLDOWN_SEC = 7200     # Пауза 2 години перед повторним сигналом на той самий рівень
+BANKROLL_USD = 200.0
+MIN_EDGE_SHORT_PCT = 6.0
+MIN_EDGE_LONG_PCT = 10.0
+MIN_EV_PCT = 12.0
+KELLY_FRACTION = 0.25
+ALERT_COOLDOWN_SEC = 7200
 HISTORY_FILE = "sent_ev_alerts.json"
 
 TG_URL = "https://" + "api." + "telegram." + "org"
@@ -101,10 +101,9 @@ def calc_kelly_bet(fair_prob, price):
     return min(round(bet, 2), round(BANKROLL_USD * 0.25, 2))
 
 def fetch_active_coin_events(pm_name):
-    """Автоматично шукає всі денні, тижневі, місячні та річні цінові події для монети."""
     events = []
     seen_slugs = set()
-    for offset in:
+    for offset in range(0, 500, 100):
         try:
             resp = requests.get(
                 f"{GAMMA_URL}/events",
@@ -210,7 +209,7 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
                 bet = calc_kelly_bet(fair_p, ask_p)
                 shares = int(bet / ask_p)
                 emoji = "🟢" if side == "YES" else "🔴"
-                send_telegram(
+                msg = (
                     f"🎯 <b>+EV СИГНАЛ {coin} (Спот: ${spot:,.2f})</b>\n"
                     f"⏱ Горизонт: <b>{pm['horizon']}</b> (~{pm['days_left']} дн. | експ. Deribit {exp_code})\n"
                     f"📌 {pm['question']}\n\n"
@@ -219,6 +218,7 @@ def evaluate_and_alert(coin, spot, exp_code, pm, mids, history):
                     f"📈 <b>Очікувана дохідність (+EV):</b> <b>+{ev:.1f}%</b>\n"
                     f"💰 <b>Рекомендована ставка (¼ Келлі):</b> <b>${bet:.2f}</b> (~{shares} акцій)"
                 )
+                send_telegram(msg)
                 history[key] = now
                 updated = True
     return updated
@@ -239,7 +239,6 @@ def main():
             markets = parse_event_markets(ev, now_utc)
             for pm in markets:
                 best_exp, diff_days = find_closest_expiry(expirations.keys(), pm["end_dt"])
-                # Допускаємо розбіжність дати експірації не більше ніж 15% від терміну до кінця події (або 2 дні для коротких)
                 max_allowed_diff = max(2, int(pm["days_left"] * 0.15))
                 if best_exp and diff_days <= max_allowed_diff:
                     if evaluate_and_alert(coin, spot, best_exp, pm, expirations[best_exp], hist):
